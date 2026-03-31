@@ -13,8 +13,8 @@ from gui import VideoStream, WebViewGUI
 
 class AnonymityApp:
     def __init__(self):
-        # Models: detector.onnx for bounding boxes, mobilefacenet.onnx for identity
-        self.detector = FaceDetector()          # uses models/detector.onnx
+        # Models: face_yolov8n.onnx for bounding boxes, mobilefacenet.onnx for identity
+        self.detector = FaceDetector("models/face_yolov8n.onnx")
         self.recognizer = FaceRecognizer()      # uses models/mobilefacenet.onnx for vlogger ID
 
         # Camera capture thread (hardware speed)
@@ -31,7 +31,7 @@ class AnonymityApp:
         self.privacy_enabled = True
         self.mode = 'video'
         self.state = "VLOGGING"
-        self.orientation = "portrait"
+        self.orientation = "landscape"
         self.is_recording = False
         self.face_metadata = []  # Shared with bridge
 
@@ -131,7 +131,9 @@ class AnonymityApp:
 
             # --- ENROLLMENT STATE ---
             if self.state == "ENROLLING":
-                status = self.enrollment.process_enrollment_frame(frame)
+                # High-res detection for enrollment quality
+                detections = self.detector.detect_faces(frame)
+                status = self.enrollment.process_enrollment_frame(frame, detections)
                 self.bridge.emit_enrollment_threadsafe(status)
                 if status["is_complete"]:
                     self.load_profiles()
@@ -155,8 +157,8 @@ class AnonymityApp:
                 proxy = cv2.resize(frame, (640, 360))
                 proxy_faces = self.detector.detect_faces(proxy)
                 detected_boxes = [
-                    [int(x1 * 2), int(y1 * 2), int(x2 * 2), int(y2 * 2)]
-                    for (x1, y1, x2, y2) in proxy_faces
+                    [int(f["box"][0] * 2), int(f["box"][1] * 2), int(f["box"][2] * 2), int(f["box"][3] * 2)]
+                    for f in proxy_faces
                 ]
 
             # --- RECOGNITION PHASE (MobileFaceNet only when it's time) ---
@@ -170,8 +172,9 @@ class AnonymityApp:
                     v_emb = self.recognizer.get_vlogger_embedding(roi_proc)
                     for profile_data in galleries:
                         v_profile = [p["vlogger"] for p in profile_data]
-                        v_dist = self.recognizer.mean_top_k_distance(v_emb, v_profile, k=5)
-                        if v_dist < 0.25:
+                        # Use Best-Match (Min Distance) to ensure any of the 5 poses triggers recognition
+                        v_dist = min([self.recognizer.calculate_distance(v_emb, p_emb) for p_emb in v_profile])
+                        if v_dist < 0.40: # Robust threshold for best-match
                             vlogger_indices.add(i)
                             break
 

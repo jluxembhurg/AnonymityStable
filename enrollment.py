@@ -11,118 +11,270 @@ class EnrollmentModule:
         self.recognizer = recognizer if recognizer else FaceRecognizer()
         self.save_path = "data/vlogger_profiles.npy"
         
-        # 9 Zones: Center, North, NE, East, SE, South, SW, West, NW
-        self.zones = ["C", "N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+        # 5 Key Angles: Front, Left Profile, Right Profile, Up, Down
+        self.zones = ["Front", "Left", "Right", "Up", "Down"]
         self.coverage = {z: 0 for z in self.zones}
-        self.target_per_zone = 3
-        self.embeddings = []
-        self.frame_count = 0
         
-        self.compass_map = {
-            "C":  (0, 0), "N":  (0, -1), "NE": (1, -1), "E":  (1, 0),
-            "SE": (1, 1), "S":  (0, 1), "SW": (-1, 1), "W":  (-1, 0), "NW": (-1, -1)
-        }
+        # Pro Target: 1 "Master" embedding per direction
+        self.samples_per_direction = 10 # Faster capture (~1.5 seconds)
+        self.current_buffer = [] 
+        
+        self.frame_count = 0
+        self.embeddings = []
+        
         self.instr_map = {
-            "N": "Look UP", "S": "Look DOWN", 
-            "E": "Look RIGHT", "W": "Look LEFT",
-            "NE": "Look UP-RIGHT", "NW": "Look UP-LEFT", 
-            "SE": "Look DOWN-RIGHT", "SW": "Look DOWN-LEFT"
+            "Front": "Look Center", 
+            "Left": "Turn Head LEFT", 
+            "Right": "Turn Head RIGHT",
+            "Up": "Look UP", 
+            "Down": "Look DOWN"
         }
+        
+        # Stability State
+        self.last_offset_x = 50.0
+        self.last_offset_y = 50.0
+        self.missed_frames = 0
+        self.max_missed = 15 # Grace period for missed detections
+        self.wrong_pose_frames = 0
+        self.max_wrong_pose = 10 # Grace period for looking slightly away
+        
+        # Stability History
+        self.center_history = []
+        self.max_history = 5
 
     def reset(self):
-        self.embeddings = []
+        """Resets the enrollment status and buffers."""
         self.coverage = {z: 0 for z in self.zones}
-        self.frame_count = 0
-        print("[ENROLL] Modules Reset")
+        self.current_buffer = []
+        self.embeddings = []
+        self.last_offset_x = 50.0
+        self.last_offset_y = 50.0
+        self.missed_frames = 0
+        print("[ENROLL] Enrollment State Reset.")
 
-    def get_coverage_zone(self, norm_x: float, norm_y: float) -> str:
-        dx = norm_x - 0.5
-        dy = norm_y - 0.5
-        
-        # Proportional Screen-Safe Grid
-        # h=0.02 and v=0.035 map inversely to 16:9 to create a PERFECT SQUARE UI grid
-        # Center cell is `w-4%`, `h-7%`. Total 3x3 Grid is `w-12%`, `h-21%`.
-        h_thresh = 0.02 
-        v_thresh = 0.035 
-        diag_thresh = 0.02 # Strict square diagonal locking
-        
-        if abs(dx) < h_thresh and abs(dy) < v_thresh: 
-            return "C"
-        
-        if dy < -v_thresh: # North area
-            if dx < -diag_thresh: return "NW"
-            if dx > diag_thresh: return "NE"
-            return "N"
-        if dy > v_thresh: # South area
-            if dx < -diag_thresh: return "SW"
-            if dx > diag_thresh: return "SE"
-            return "S"
+    def get_pose(self, frame, results=None) -> tuple[str | None, float, float]:
+        """
+        Uses YOLOv8 5-point landmarks for robust pose estimation.
+        Landmarks: 0:L_Eye, 1:R_Eye, 2:Nose, 3:L_Mouth, 4:R_Mouth
+        """
+        if results is None:
+            results = self.detector.detect_faces(frame)
             
-        # Middle vertical band (E/W)
-        if dx < -h_thresh: return "W"
-        if dx > h_thresh: return "E"
-        return "C"
-
-    def process_enrollment_frame(self, frame):
-        """Processes a single frame for enrollment and returns UI status."""
-        h_proc, w_proc = frame.shape[:2]
-        faces = self.detector.detect_faces(frame)
-        current_zone = None
-        
-        if faces:
-            faces.sort(key=lambda b: (b[2]-b[0]) * (b[3]-b[1]), reverse=True)
-            box = faces[0]
-            norm_x = ((box[0] + box[2]) / 2) / w_proc
-            norm_y = ((box[1] + box[3]) / 2) / h_proc
-            current_zone = self.get_coverage_zone(norm_x, norm_y)
+        if not results:
+            return None, self.last_offset_x, self.last_offset_y
             
-            # Enforce 10-frame interval between samples per specification
-            if current_zone and self.coverage[current_zone] < self.target_per_zone and self.frame_count % 10 == 0:
-                face_img = frame[box[1]:box[3], box[0]:box[2]]
-                if face_img.size > 0:
-                    spatial_emb = self.recognizer.get_spatial_embedding(face_img)
-                    vlogger_emb = self.recognizer.get_vlogger_embedding(face_img)
-                    
-                    # Ensure Unit Normalization (norm=1) as specified
-                    spatial_emb = spatial_emb / (np.linalg.norm(spatial_emb) + 1e-6)
-                    vlogger_emb = vlogger_emb / (np.linalg.norm(vlogger_emb) + 1e-6)
-                    
-                    self.embeddings.append({"spatial": spatial_emb, "vlogger": vlogger_emb})
-                    self.coverage[current_zone] += 1
-                    print(f"[ENROLL] Captured sample for Zone {current_zone} ({self.coverage[current_zone]}/{self.target_per_zone})")
-
-        self.frame_count += 1
+        # Focus on the highest confidence face for enrollment
+        results.sort(key=lambda x: x['confidence'], reverse=True)
+        face = results[0]
+        kps = face['keypoints'] # 5x2 array
         
-        # Determine guidance
-        next_target_zone = None
+        # Check if landmarks are zeroed (Fallback for 5-channel models)
+        if np.all(kps == 0):
+            return self.get_pose_from_box(frame, face)
+        
+        # 1. Yaw (Horizontal Rotation)
+        # Ratio of nose horizontal position between two eyes
+        # 0.5 is centered. > 0.7 is Left, < 0.3 is Right
+        eye_dist = np.linalg.norm(kps[0] - kps[1])
+        if eye_dist == 0: return None, 50, 50
+        
+        # Project nose onto the eye line
+        eye_vec = kps[1] - kps[0]
+        nose_vec = kps[2] - kps[0]
+        proj = np.dot(nose_vec, eye_vec) / (np.linalg.norm(eye_vec)**2)
+        yaw_score = proj # 0.5 is center
+        
+        # 2. Pitch (Vertical Tilt)
+        # Position of nose relative to eye-mouth vertical midpoint
+        eye_mid = (kps[0] + kps[1]) / 2
+        mouth_mid = (kps[3] + kps[4]) / 2
+        face_height = np.linalg.norm(mouth_mid - eye_mid)
+        if face_height == 0: return None, 50, 50
+        
+        nose_vertical_pos = np.linalg.norm(kps[2] - eye_mid) / face_height
+        pitch_score = nose_vertical_pos # ~0.4-0.5 is center
+        
+        # Smoothing (EMA) - Increased alpha for faster response
+        smoothed_x = (0.4 * yaw_score * 100) + (0.6 * self.last_offset_x)
+        smoothed_y = (0.4 * pitch_score * 100) + (0.6 * self.last_offset_y)
+        self.last_offset_x = smoothed_x
+        self.last_offset_y = smoothed_y
+        
+        # Triage Pose (Thresholds broadened for stability)
+        current_pose = "Front"
+        if smoothed_x > 68: current_pose = "Left"
+        elif smoothed_x < 32: current_pose = "Right"
+        elif smoothed_y < 38: current_pose = "Up"
+        elif smoothed_y > 62: current_pose = "Down"
+        else: current_pose = "Front"
+        
+        return current_pose, smoothed_x, smoothed_y
+
+    def get_pose_from_box(self, frame: np.ndarray, face_result: dict) -> tuple[str | None, float, float]:
+        """
+        Fallback pose estimation using the face bounding box position.
+        Yaw: Left/Right based on X position.
+        Pitch: Up/Down based on Y position.
+        """
+        h, w = frame.shape[:2]
+        x1, y1, x2, y2 = face_result['box']
+        cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+        
+        # Calculate scores relative to frame (0-1 range)
+        # Yaw: 0.0 (Far Left) to 1.0 (Far Right). 0.5 is Center.
+        yaw_score = cx / w
+        # Pitch: 0.0 (Far Top) to 1.0 (Far Bottom). 0.5 is Center.
+        pitch_score = cy / h
+        
+        # Normalize to the same scale as landmark-based scores
+        # Landmark yaw was approx 0.5 centered.
+        # Box yaw 0.5 is also centered.
+        # Increase smoothing speed for better responsiveness (0.6 alpha)
+        smoothed_x = (0.6 * yaw_score * 100) + (0.4 * self.last_offset_x)
+        smoothed_y = (0.6 * pitch_score * 100) + (0.4 * self.last_offset_y)
+        self.last_offset_x = smoothed_x
+        self.last_offset_y = smoothed_y
+        
+        # Thresholds centered around 50%
+        current_pose = "Front"
+        if smoothed_x < 48: current_pose = "Left"
+        elif smoothed_x > 52: current_pose = "Right"
+        elif smoothed_y < 47: current_pose = "Up"
+        elif smoothed_y > 53: current_pose = "Down"
+        else: current_pose = "Front"
+        
+        return current_pose, smoothed_x, smoothed_y
+
+    def is_face_stable(self, face_result: dict, frame_shape: tuple) -> bool:
+        """
+        Heuristic to ensure the face is suitable for enrollment.
+        Checks: Size, Centering, and landmark presence.
+        """
+        h, w = frame_shape[:2]
+        x1, y1, x2, y2 = face_result['box']
+        bw, bh = x2 - x1, y2 - y1
+        
+        # 1. Size Check (Face should be at least 20% of frame height)
+        if bh < (h * 0.20): return False
+        
+        # 2. Centering Check (Face center should be within the middle 60% of frame)
+        cx, cy = self.detector.get_face_center(face_result)
+        if cx < (w * 0.2) or cx > (w * 0.8) or cy < (h * 0.2) or cy > (h * 0.8):
+            return False
+            
+        # 3. Movement Stability (Center of face shouldn't jump too much)
+        self.center_history.append((cx, cy))
+        if len(self.center_history) > self.max_history:
+            self.center_history.pop(0)
+            
+        if len(self.center_history) == self.max_history:
+            coords = np.array(self.center_history)
+            std_dev = np.std(coords, axis=0)
+            if np.max(std_dev) > 30: # Relaxed from 15 for box-only mode
+                return False
+                
+        return True
+
+    def process_enrollment_frame(self, frame, detections=None):
+        """High-Fidelity AI Enrollment Session"""
+        current_pose, norm_x, norm_y = self.get_pose(frame, detections)
+        
+        # Find next target
+        target_direction = None
         for z in self.zones:
-            if self.coverage[z] < self.target_per_zone:
-                next_target_zone = z
+            if self.coverage[z] < 100:
+                target_direction = z
                 break
         
-        is_complete = all(v >= self.target_per_zone for v in self.coverage.values())
+        # Logic Loop
+        if current_pose == target_direction:
+            self.missed_frames = 0
+            self.wrong_pose_frames = 0
+            
+            # Use pre-detected face for speed
+            target_face = None
+            if detections:
+                detections.sort(key=lambda r: (r['box'][2]-r['box'][0]) * (r['box'][3]-r['box'][1]), reverse=True)
+                target_face = detections[0]
+            else:
+                results = self.detector.detect_faces(frame)
+                if results:
+                    results.sort(key=lambda r: (r['box'][2]-r['box'][0]) * (r['box'][3]-r['box'][1]), reverse=True)
+                    target_face = results[0]
+
+            if target_face:
+                if not self.is_face_stable(target_face, frame.shape):
+                    return {
+                        "current_zone": current_pose,
+                        "target_zone": target_direction,
+                        "next_instruction": "STABILIZE FACE IN CENTER",
+                        "coverage": self.coverage,
+                        "progress": sum(self.coverage.values()) / (len(self.zones) * 100),
+                        "is_complete": False,
+                        "norm_x": norm_x,
+                        "norm_y": norm_y
+                    }
+
+                box = target_face['box']
+                face_img = frame[box[1]:box[3], box[0]:box[2]]
+                
+                if face_img.size > 0:
+                    try:
+                        v_emb = self.recognizer.get_vlogger_embedding(face_img)
+                        s_emb = self.recognizer.get_spatial_embedding(face_img)
+                        
+                        self.current_buffer.append({"vlogger": v_emb, "spatial": s_emb})
+                        self.coverage[target_direction] = int((len(self.current_buffer) / self.samples_per_direction) * 100)
+                        
+                        if len(self.current_buffer) >= self.samples_per_direction:
+                            avg_v = np.mean([b["vlogger"] for b in self.current_buffer], axis=0)
+                            avg_s = np.mean([b["spatial"] for b in self.current_buffer], axis=0)
+                            avg_v /= (np.linalg.norm(avg_v) + 1e-6)
+                            avg_s /= (np.linalg.norm(avg_s) + 1e-6)
+                            
+                            self.embeddings.append({"vlogger": avg_v, "spatial": avg_s})
+                            self.current_buffer = [] 
+                            print(f"[ENROLL] Verified {target_direction} pose.")
+                    except Exception as e:
+                        print(f"[ENROLL] Frame processing error: {e}")
+        else:
+            # Different target pose detected?
+            if current_pose is not None and current_pose != "Front" and current_pose != target_direction:
+                # Persistent wrong pose: penalty increases
+                self.wrong_pose_frames += 1
+                if self.wrong_pose_frames > self.max_wrong_pose:
+                    print(f"[ENROLL] Pose reset: Head turned to {current_pose} instead of {target_direction}")
+                    self.current_buffer = []
+                    self.coverage[target_direction] = 0
+                    self.wrong_pose_frames = 0
+            else:
+                # Lost track or neutral: pulse grace counter
+                self.missed_frames += 1
+                if self.missed_frames > self.max_missed:
+                    if len(self.current_buffer) > 0:
+                        print(f"[ENROLL] Pose lost. Stabilize your head.")
+                        self.current_buffer = []
+                        self.coverage[target_direction] = 0
+                    self.missed_frames = 0
+
+        is_complete = all(self.coverage[z] >= 100 for z in self.zones)
         if is_complete:
             self.save()
 
-        # Handle instruction persistence feedback
-        instruction = "COMPLETE"
-        if not is_complete:
-            raw_instr = self.instr_map.get(next_target_zone, "Keep Still")
-            # If user is in a zone that's ALREADY full, tell them to move.
-            if current_zone and self.coverage[current_zone] >= self.target_per_zone and current_zone != "C":
-                instruction = f"DONE! {raw_instr}"
-            else:
-                instruction = raw_instr
+        # Guidance UI
+        instruction = "COMPLETE" if is_complete else self.instr_map.get(target_direction, "...")
+        if current_pose == target_direction and not is_complete:
+            instruction = f"HOLDING... {self.coverage[target_direction]}%"
 
         return {
-            "current_zone": current_zone,
-            "target_zone": next_target_zone,
+            "current_zone": current_pose,
+            "target_zone": target_direction,
             "next_instruction": instruction,
             "coverage": self.coverage,
-            "progress": sum(self.coverage.values()) / (len(self.zones) * self.target_per_zone),
+            "progress": sum(self.coverage.values()) / (len(self.zones) * 100),
             "is_complete": is_complete,
-            "norm_x": norm_x * 100 if current_zone else None,
-            "norm_y": norm_y * 100 if current_zone else None
+            "norm_x": norm_x,
+            "norm_y": norm_y
         }
 
     def save(self):

@@ -169,10 +169,6 @@ class WebBridge:
                 self.capture_requested = True
                 print(f"[WEB] Photo capture requested by {sid}")
 
-        @self.sio.on('toggle_orientation')
-        async def toggle_orientation(sid):
-            self.app_instance.orientation = "landscape" if self.app_instance.orientation == "portrait" else "portrait"
-            await self.sio.emit('status_update', self.app_instance.get_status())
 
         @self.sio.on('start_enrollment')
         async def start_enrollment(sid):
@@ -189,7 +185,15 @@ class WebBridge:
             if hasattr(self.app_instance, 'enrollment'):
                 self.app_instance.enrollment.reset()
                 print("[WEB] Enrollment Reset (Retake)")
+                # Push status and updated (empty) enrollment coverage
                 await self.sio.emit('status_update', self.app_instance.get_status())
+                await self.sio.emit('enrollment_update', {
+                    "next_instruction": "Look Center",
+                    "coverage": {z: 0 for z in ["Front", "Left", "Right", "Up", "Down"]},
+                    "progress": 0,
+                    "is_complete": False,
+                    "norm_x": 50, "norm_y": 50
+                })
 
         @self.sio.on('enroll_cancel')
         async def enroll_cancel(sid):
