@@ -216,25 +216,61 @@ class EnrollmentModule:
                     }
 
                 box = target_face['box']
+                kps = target_face['keypoints']
                 face_img = frame[box[1]:box[3], box[0]:box[2]]
                 
                 if face_img.size > 0:
+                    # --- QUALITY CHECK: Sharpness Filter ---
+                    gray_face = cv2.cvtColor(face_img, cv2.COLOR_BGR2GRAY)
+                    sharpness = cv2.Laplacian(gray_face, cv2.CV_64F).var()
+                    if sharpness < 100: # Threshold for "too blurry"
+                        return {
+                            "current_zone": current_pose,
+                            "target_zone": target_direction,
+                            "next_instruction": "HOLD STILL (BLURRY)",
+                            "coverage": self.coverage,
+                            "progress": sum(self.coverage.values()) / (len(self.zones) * 100),
+                            "is_complete": False,
+                            "norm_x": norm_x, "norm_y": norm_y
+                        }
+
+                    # --- SYNTHETIC LANDMARKS (For 5-channel models) ---
+                    if np.all(kps == 0):
+                        # Estimate eye/nose/mouth positions based on box proportions
+                        # Standard face ratios: eyes at 35%, nose at 55%, mouth at 80%
+                        fbw, fbh = face_img.shape[1], face_img.shape[0]
+                        kps = np.array([
+                            [fbw * 0.35, fbh * 0.35], # L Eye
+                            [fbw * 0.65, fbh * 0.35], # R Eye
+                            [fbw * 0.50, fbh * 0.55], # Nose
+                            [fbw * 0.40, fbh * 0.80], # L Mouth
+                            [fbw * 0.60, fbh * 0.80]  # R Mouth
+                        ])
+                    else:
+                        # Localize real landmarks
+                        kps = kps - [box[0], box[1]]
+
                     try:
-                        v_emb = self.recognizer.get_vlogger_embedding(face_img)
+                        # Use Alignment for high-fidelity enrollment
+                        v_emb = self.recognizer.get_vlogger_embedding(face_img, kps)
                         s_emb = self.recognizer.get_spatial_embedding(face_img)
                         
                         self.current_buffer.append({"vlogger": v_emb, "spatial": s_emb})
                         self.coverage[target_direction] = int((len(self.current_buffer) / self.samples_per_direction) * 100)
                         
                         if len(self.current_buffer) >= self.samples_per_direction:
-                            avg_v = np.mean([b["vlogger"] for b in self.current_buffer], axis=0)
-                            avg_s = np.mean([b["spatial"] for b in self.current_buffer], axis=0)
+                            # Use median to filter out outliers
+                            v_all = np.array([b["vlogger"] for b in self.current_buffer])
+                            s_all = np.array([b["spatial"] for b in self.current_buffer])
+                            avg_v = np.median(v_all, axis=0)
+                            avg_s = np.median(s_all, axis=0)
+                            
                             avg_v /= (np.linalg.norm(avg_v) + 1e-6)
                             avg_s /= (np.linalg.norm(avg_s) + 1e-6)
                             
                             self.embeddings.append({"vlogger": avg_v, "spatial": avg_s})
                             self.current_buffer = [] 
-                            print(f"[ENROLL] Verified {target_direction} pose.")
+                            print(f"[ENROLL] Verified {target_direction} pose (Quality: {int(sharpness)})")
                     except Exception as e:
                         print(f"[ENROLL] Frame processing error: {e}")
         else:

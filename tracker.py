@@ -11,7 +11,8 @@ from typing import List, Dict, Tuple, Optional, Set
 #   - Confirmed non-vlogger → blurred IMMEDIATELY on re-detection via cache
 # ─────────────────────────────────────────────────────────────────────────────
 
-GHOST_FRAMES   = 10   # Frames to keep track active after last AI detection
+GHOST_FRAMES   = 15   # Default frames to keep track active
+VLOGGER_GHOST_FRAMES = 150 # 5 seconds at 30fps for the locked vlogger
 LK_PARAMS = dict(
     winSize=(21, 21),
     maxLevel=3,
@@ -26,6 +27,7 @@ class TrackedFace:
         self.is_vlogger = is_vlogger
         self.identity_confirmed = identity_confirmed
         self.disappeared = 0  # Number of frames since last AI detection match
+        self.vlogger_score = 5 if is_vlogger and identity_confirmed else 0 # 0-10 scale
 
         # Seed optical flow points from the centre region of the face
         self.pts = self._seed_points(box, frame_gray)
@@ -58,6 +60,8 @@ class FaceTracker:
         self.prev_gray: Optional[np.ndarray] = None
         self.session_cache: Dict[int, bool] = {}
         self.confirmed_non_vlogger_boxes: List[List[int]] = []
+        self.vlogger_locked_id: Optional[int] = None
+        self.vlogger_anchor_box: Optional[List[int]] = None
 
     def tick(self, frame: np.ndarray) -> List[Dict]:
         """
@@ -71,6 +75,9 @@ class FaceTracker:
             for tid in list(self.faces.keys()):
                 self.faces[tid].disappeared += 1
                 if self.faces[tid].disappeared > self.max_disappeared:
+                    if tid == self.vlogger_locked_id:
+                        print(f"[TRACKER] Locked Vlogger ID {tid} lost.")
+                        self.vlogger_locked_id = None
                     del self.faces[tid]
 
         self.prev_gray = gray
@@ -81,78 +88,169 @@ class FaceTracker:
                vlogger_indices: List[int] = None,
                recognition_ran: bool = False) -> List[Dict]:
         """
-        Call on detection frames.
+        Call on detection frames. Implements Vlogger-Guard 2.0 Anchor Logic.
         """
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         vlogger_set: Set[int] = set(vlogger_indices or [])
+        
+        used_cols = set()
+        used_tids = set()
+        inheritance_col = -1
 
         if not detected_boxes:
             self._age_disappeared()
             self.prev_gray = gray
             return self.get_metadata()
 
-        if not self.faces:
-            for i, box in enumerate(detected_boxes):
-                is_v, confirmed = self._resolve_identity(
-                    i, box, vlogger_set, recognition_ran, is_new=True
-                )
-                tf = TrackedFace(self.next_id, box, is_v, confirmed, gray)
+        # --- STEP 1: PERMANENT ANCHOR MATCHING ---
+        # We always try to match the "Permanent Anchor" first
+        if self.vlogger_anchor_box is not None:
+            best_iou = 0.20 # Very lenient for the anchor
+            best_col = -1
+            
+            for col, d_box in enumerate(detected_boxes):
+                iou = self._iou(self.vlogger_anchor_box, d_box)
+                if iou > best_iou:
+                    best_iou = iou
+                    best_col = col
+            
+            # If IOU fails, try distance fallback for the anchor
+            if best_col == -1:
+                best_dist = 250
+                a_cent = self._centroid(self.vlogger_anchor_box)
+                for col, d_box in enumerate(detected_boxes):
+                    d_cent = self._centroid(d_box)
+                    dist = np.linalg.norm(np.array(a_cent) - np.array(d_cent))
+                    if dist < best_dist:
+                        best_dist = dist
+                        best_col = col
+
+            if best_col != -1:
+                # We found a face matching the anchor!
+                inheritance_col = best_col
+                
+                # If this matches an existing face, update it
+                vid = self.vlogger_locked_id
+                if vid is not None and vid in self.faces:
+                    v_face = self.faces[vid]
+                    v_face.box = self._smooth_box(v_face.box, detected_boxes[best_col])
+                    v_face.disappeared = 0
+                    v_face.vlogger_score = min(10, v_face.vlogger_score + 1)
+                    v_face.pts = v_face._seed_points(v_face.box, gray)
+                    used_tids.add(vid)
+                    used_cols.add(best_col)
+                    self.vlogger_anchor_box = v_face.box
+                # Else: it's a new ID, it will be handled in Step 3 (Inheritance)
+
+        # --- STEP 2: IOU MATCHING FOR OTHERS ---
+        t_ids = [tid for tid in self.faces.keys() if tid not in used_tids]
+        d_cols = [col for col in range(len(detected_boxes)) if col not in used_cols]
+        
+        if t_ids and d_cols:
+            # First try IOU matching for everyone (more stable than distance)
+            for tid in list(t_ids):
+                t_face = self.faces[tid]
+                best_iou = 0.3
+                best_col = -1
+                for col in d_cols:
+                    if col in used_cols: continue
+                    iou = self._iou(t_face.box, detected_boxes[col])
+                    if iou > best_iou:
+                        best_iou = iou
+                        best_col = col
+                
+                if best_col != -1:
+                    t_face.box = self._smooth_box(t_face.box, detected_boxes[best_col])
+                    t_face.disappeared = 0
+                    t_face.pts = t_face._seed_points(t_face.box, gray)
+                    
+                    if recognition_ran:
+                        is_v_hit = best_col in vlogger_set
+                        if self.vlogger_locked_id is not None and tid != self.vlogger_locked_id:
+                            is_v_hit = False
+                        
+                        t_face.vlogger_score = min(10, t_face.vlogger_score + (2 if is_v_hit else -2))
+                        t_face.is_vlogger = t_face.vlogger_score >= 4
+                        if t_face.vlogger_score >= 8 and self.vlogger_locked_id is None:
+                            print(f"[TRACKER] Identity LOCKED to Face ID {tid}")
+                            self.vlogger_locked_id = tid
+                            self.vlogger_anchor_box = t_face.box
+
+                    used_tids.add(tid)
+                    used_cols.add(best_col)
+                    t_ids.remove(tid)
+                    d_cols.remove(best_col)
+
+        # --- STEP 2.1: DISTANCE FALLBACK ---
+        if t_ids and d_cols:
+            t_cents = [self._centroid(self.faces[tid].box) for tid in t_ids]
+            d_cents = [self._centroid(detected_boxes[col]) for col in d_cols]
+            dist_mat = np.linalg.norm(np.array(t_cents)[:, np.newaxis] - np.array(d_cents), axis=2)
+            
+            rows = dist_mat.min(axis=1).argsort()
+            cols = dist_mat.argmin(axis=1)[rows]
+            for row, col_idx in zip(rows, cols):
+                real_col = d_cols[col_idx]
+                if real_col in used_cols: continue
+                tid = t_ids[row]
+                
+                tf = self.faces[tid]
+                tf.box = self._smooth_box(tf.box, detected_boxes[real_col])
+                tf.disappeared = 0
+                tf.pts = tf._seed_points(tf.box, gray)
+                
+                if recognition_ran:
+                    is_v_hit = real_col in vlogger_set
+                    if self.vlogger_locked_id is not None and tid != self.vlogger_locked_id:
+                        is_v_hit = False
+                    tf.vlogger_score = min(10, tf.vlogger_score + (2 if is_v_hit else -2))
+                    tf.is_vlogger = tf.vlogger_score >= 4
+                    if tf.vlogger_score >= 8 and self.vlogger_locked_id is None:
+                        print(f"[TRACKER] Identity LOCKED to Face ID {tid}")
+                        self.vlogger_locked_id = tid
+                        self.vlogger_anchor_box = tf.box
+                
+                used_tids.add(tid)
+                used_cols.add(real_col)
+
+        # --- STEP 3: REGISTRATION & INHERITANCE ---
+        for col in range(len(detected_boxes)):
+            if col not in used_cols:
+                is_v, confirmed = self._resolve_identity(col, detected_boxes[col], vlogger_set, recognition_ran, True)
+                
+                # INHERITANCE: If this new detection "re-anchored" the lost vlogger
+                if col == inheritance_col:
+                    print(f"[TRACKER] Identity ANCHOR inherited by new ID {self.next_id}")
+                    is_v, confirmed = True, True
+                    self.vlogger_locked_id = self.next_id
+                    self.vlogger_anchor_box = detected_boxes[col]
+                
+                tf = TrackedFace(self.next_id, detected_boxes[col], is_v, confirmed, gray)
+                
+                if col == inheritance_col: 
+                    tf.vlogger_score = 10 # Fully locked immediately
+                elif is_v and recognition_ran:
+                    # New face identified as vlogger by AI
+                    tf.vlogger_score = 6 # Start strong so it unblurs faster
+                    if self.vlogger_locked_id is None:
+                        print(f"[TRACKER] Identity LOCKED (Instant) to Face ID {self.next_id}")
+                        self.vlogger_locked_id = self.next_id
+                        self.vlogger_anchor_box = tf.box
+                
                 self.faces[self.next_id] = tf
                 self.next_id += 1
-            self.prev_gray = gray
-            return self.get_metadata()
 
-        # Match new detections to existing tracks
-        t_ids = list(self.faces.keys())
-        t_cents = [self._centroid(self.faces[tid].box) for tid in t_ids]
-        d_cents = [self._centroid(b) for b in detected_boxes]
-
-        dist = np.linalg.norm(
-            np.array(t_cents)[:, np.newaxis] - np.array(d_cents), axis=2
-        )
-
-        rows = dist.min(axis=1).argsort()
-        cols = dist.argmin(axis=1)[rows]
-        used_rows, used_cols = set(), set()
-
-        for row, col in zip(rows, cols):
-            if row in used_rows or col in used_cols:
-                continue
-            if dist[row, col] > 160:
-                continue
-
-            tid = t_ids[row]
-            tf = self.faces[tid]
-            tf.box = detected_boxes[col]
-            tf.disappeared = 0  # <--- RESET ONLY ON AI DETECTION MATCH
-            tf.pts = tf._seed_points(tf.box, gray)
-
-            if recognition_ran:
-                is_v = col in vlogger_set
-                tf.is_vlogger = is_v
-                tf.identity_confirmed = True
-                self.session_cache[tid] = is_v
-                if not is_v:
-                    self.confirmed_non_vlogger_boxes.append(list(tf.box))
-                    self.confirmed_non_vlogger_boxes = self.confirmed_non_vlogger_boxes[-20:]
-
-            used_rows.add(row), used_cols.add(col)
-
-        # Age unmatched tracks
-        for row in set(range(len(t_ids))) - used_rows:
-            tid = t_ids[row]
-            self.faces[tid].disappeared += 1
-            if self.faces[tid].disappeared > self.max_disappeared:
-                del self.faces[tid]
-
-        # Register unmatched new detections
-        for col in set(range(len(detected_boxes))) - used_cols:
-            is_v, confirmed = self._resolve_identity(
-                col, detected_boxes[col], vlogger_set, recognition_ran, is_new=True
-            )
-            tf = TrackedFace(self.next_id, detected_boxes[col], is_v, confirmed, gray)
-            self.faces[self.next_id] = tf
-            self.next_id += 1
+        # --- STEP 4: CLEANUP ---
+        for tid in list(self.faces.keys()):
+            if tid not in used_tids:
+                self.faces[tid].disappeared += 1
+                max_d = VLOGGER_GHOST_FRAMES if tid == self.vlogger_locked_id else self.max_disappeared
+                if self.faces[tid].disappeared > max_d:
+                    if tid == self.vlogger_locked_id:
+                        print(f"[TRACKER] Locked Vlogger ID {tid} lost (track deleted).")
+                        # NOTE: We DON'T set vlogger_locked_id to None here anymore!
+                        # We let the Anchor persist so it can be inherited by a new ID.
+                    del self.faces[tid]
 
         self.prev_gray = gray
         return self.get_metadata()
@@ -208,6 +306,9 @@ class FaceTracker:
         for tid in list(self.faces.keys()):
             self.faces[tid].disappeared += 1
             if self.faces[tid].disappeared > self.max_disappeared:
+                if tid == self.vlogger_locked_id:
+                    print(f"[TRACKER] Locked Vlogger ID {tid} lost (aged out).")
+                    self.vlogger_locked_id = None
                 del self.faces[tid]
 
     def _resolve_identity(self, det_idx: int, box: List[int],
@@ -223,16 +324,38 @@ class FaceTracker:
             is_v = det_idx in vlogger_set
             return is_v, True
 
-        # Check if this detection is close to a previously confirmed non-vlogger
+        # GLOBAL COMPETITION: If a vlogger is locked, NO ONE ELSE can be unblurred.
+        if self.vlogger_locked_id is not None:
+            return False, True
+
+        # Check for non-vlogger cache...
         cent = self._centroid(box)
         for cached_box in self.confirmed_non_vlogger_boxes:
-            c2 = self._centroid(cached_box)
-            if np.linalg.norm(np.array(cent) - np.array(c2)) < 150:
-                return False, True  # Non-vlogger cache hit → blur immediately
+            if np.linalg.norm(np.array(cent) - np.array(self._centroid(cached_box))) < 100:
+                return False, True
 
-        # Unknown and unconfirmed → do NOT blur (protect vlogger on re-entry)
-        return True, False  # isVlogger=True means "don't blur yet"
+        return False, False
 
     def _centroid(self, box: List[int]) -> Tuple[int, int]:
+        if not box: return (0, 0)
         x1, y1, x2, y2 = box
         return (int((x1 + x2) / 2), int((y1 + y2) / 2))
+
+    def _smooth_box(self, old_box: List[int], new_box: List[int], alpha: float = 0.8) -> List[int]:
+        return [
+            int(alpha * new_box[0] + (1-alpha) * old_box[0]),
+            int(alpha * new_box[1] + (1-alpha) * old_box[1]),
+            int(alpha * new_box[2] + (1-alpha) * old_box[2]),
+            int(alpha * new_box[3] + (1-alpha) * old_box[3])
+        ]
+
+    def _iou(self, boxA: List[int], boxB: List[int]) -> float:
+        if not boxA or not boxB: return 0.0
+        xA = max(boxA[0], boxB[0])
+        yA = max(boxA[1], boxB[1])
+        xB = min(boxA[2], boxB[2])
+        yB = min(boxA[3], boxB[3])
+        interArea = max(0, xB - xA) * max(0, yB - yA)
+        boxAArea = (boxA[2] - boxA[0]) * (boxA[3] - boxA[1])
+        boxBArea = (boxB[2] - boxB[0]) * (boxB[3] - boxB[1])
+        return interArea / float(boxAArea + boxBArea - interArea + 1e-6)

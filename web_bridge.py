@@ -69,16 +69,23 @@ class WebBridge:
                 if privacy_active and not is_enrolling:
                     has_profile = len(getattr(self.app_instance, 'vlogger_galleries', [])) > 0
                     for face in metadata:
-                        if not has_profile or not face.get("isVlogger", False):
-                            x, y, w, h = face['x'], face['y'], face['w'], face['h']
-                            # Clamp coordinates to frame boundaries
-                            fh, fw = frame_to_send.shape[:2]
-                            x1, y1 = max(0, x), max(0, y)
-                            x2, y2 = min(fw, x+w), min(fh, y+h)
-                            
+                        is_v = face.get("isVlogger", False)
+                        x, y, w, h = face['x'], face['y'], face['w'], face['h']
+                        fh, fw = frame_to_send.shape[:2]
+                        x1, y1 = max(0, x), max(0, y)
+                        x2, y2 = min(fw, x+w), min(fh, y+h)
+
+                        # --- DEBUG DRAWING ---
+                        color = (0, 255, 0) if is_v else (0, 0, 255)
+                        label = f"ID:{face['id']} {'[VLOGGER]' if is_v else '[BLURRED]'}"
+                        cv2.rectangle(frame_to_send, (x1, y1), (x2, y2), color, 2)
+                        cv2.putText(frame_to_send, label, (x1, y1-10), 
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+                        # ---------------------
+
+                        if not is_v:
                             roi = frame_to_send[y1:y2, x1:x2]
                             if roi.size > 0:
-                                # Quick down-blur-up strategy
                                 s_roi = cv2.resize(roi, (roi.shape[1]//4, roi.shape[0]//4))
                                 b_roi = cv2.GaussianBlur(s_roi, (25, 25), 0)
                                 frame_to_send[y1:y2, x1:x2] = cv2.resize(b_roi, (roi.shape[1], roi.shape[0]))

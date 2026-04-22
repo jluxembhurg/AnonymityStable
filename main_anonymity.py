@@ -147,38 +147,80 @@ class AnonymityApp:
             galleries = self.vlogger_galleries
 
             # --- DETECTION PHASE (every N frames) ---
-            ran_detection = (frame_count % DETECT_EVERY == 0)
+            ran_detection = (frame_count % 2 == 0)
             ran_recognition = (frame_count % RECOGNIZE_EVERY == 0)
 
-            detected_boxes = []
-            vlogger_indices = set()
-
+            detected_faces = []
             if ran_detection:
-                proxy = cv2.resize(frame, (640, 360))
-                proxy_faces = self.detector.detect_faces(proxy)
-                detected_boxes = [
-                    [int(f["box"][0] * 2), int(f["box"][1] * 2), int(f["box"][2] * 2), int(f["box"][3] * 2)]
-                    for f in proxy_faces
-                ]
+                raw_results = self.detector.detect_faces(frame)
+                
+                # --- GLOBAL NMS (Merge Double Detections) ---
+                # Sort by confidence
+                sorted_results = sorted(raw_results, key=lambda x: x['confidence'], reverse=True)
+                filtered = []
+                for res in sorted_results:
+                    box = res['box']
+                    # 1. Size Filter: Ignore tiny ghost detections
+                    if (box[2]-box[0]) < 40 or (box[3]-box[1]) < 40: continue
+                    
+                    # 2. Overlap Filter: Merge double boxes on one face
+                    overlap = False
+                    for f in filtered:
+                        # Simple IOU inside main for NMS
+                        boxA, boxB = box, f['box']
+                        xA, yA = max(boxA[0], boxB[0]), max(boxA[1], boxB[1])
+                        xB, yB = min(boxA[2], boxB[2]), min(boxA[3], boxB[3])
+                        inter = max(0, xB - xA) * max(0, yB - yA)
+                        areaA = (boxA[2]-boxA[0]) * (boxA[3]-boxA[1])
+                        areaB = (boxB[2]-boxB[0]) * (boxB[3]-boxB[1])
+                        iou = inter / float(areaA + areaB - inter + 1e-6)
+                        
+                        if iou > 0.45:
+                            overlap = True
+                            break
+                    if not overlap:
+                        filtered.append(res)
+                
+                for f in filtered:
+                    detected_faces.append({"box": f["box"], "keypoints": f["keypoints"]})
 
-            # --- RECOGNITION PHASE (MobileFaceNet only when it's time) ---
-            if ran_recognition and galleries and detected_boxes:
-                for i, box in enumerate(detected_boxes):
+            # --- RECOGNITION PHASE (MobileFaceNet with Alignment) ---
+            vlogger_indices = set()
+            if ran_recognition and galleries and detected_faces:
+                # If a face is already LOCKED by the tracker, we prioritize it
+                locked_id = tracker.vlogger_locked_id
+                
+                for i, face in enumerate(detected_faces):
+                    # Drone Logic: If we already have a locked vlogger, don't even 
+                    # look at other faces for recognition. This prevents "identity theft."
+                    if locked_id is not None:
+                        # Match current face to the locked ID using spatial proximity
+                        cent = [(face["box"][0]+face["box"][2])/2, (face["box"][1]+face["box"][3])/2]
+                        locked_face = tracker.faces.get(locked_id)
+                        if locked_face:
+                            l_cent = [(locked_face.box[0]+locked_face.box[2])/2, (locked_face.box[1]+locked_face.box[3])/2]
+                            dist = np.linalg.norm(np.array(cent) - np.array(l_cent))
+                            if dist < 200: # Wide search tolerance
+                                pass 
+                            else:
+                                continue 
+                    
+                    box = face["box"]
+                    kps = face["keypoints"]
                     x1, y1, x2, y2 = box
-                    roi = frame[y1:y2, x1:x2]
-                    if roi.size == 0:
-                        continue
-                    roi_proc = cv2.resize(roi, (112, 112))
-                    v_emb = self.recognizer.get_vlogger_embedding(roi_proc)
+                    roi = frame[max(0, y1):min(720, y2), max(0, x1):min(1280, x2)]
+                    if roi.size == 0: continue
+                    
+                    v_emb = self.recognizer.get_vlogger_embedding(roi, kps - [x1, y1])
                     for profile_data in galleries:
                         v_profile = [p["vlogger"] for p in profile_data]
-                        # Use Best-Match (Min Distance) to ensure any of the 5 poses triggers recognition
                         v_dist = min([self.recognizer.calculate_distance(v_emb, p_emb) for p_emb in v_profile])
-                        if v_dist < 0.40: # Robust threshold for best-match
+                        if v_dist < 0.55: # More lenient for aligned faces
                             vlogger_indices.add(i)
                             break
 
             # --- TRACKER UPDATE ---
+            detected_boxes = [f["box"] for f in detected_faces]
             if ran_detection:
                 # Re-match detections and refresh optical flow seeds
                 metadata = tracker.reinit(
@@ -190,11 +232,16 @@ class AnonymityApp:
                 # Use Lucas-Kanade motion tracking (no AI needed)
                 metadata = tracker.tick(frame)
 
-            # Push updated metadata to bridge (bridge applies blur at stream time)
+            # Push updated metadata to bridge
             self.face_metadata = metadata
             self.bridge.update_metadata(metadata)
 
-            # Small yield to prevent starving capture thread
+            # --- PERIODIC TERMINAL LOGGING ---
+            if frame_count % 30 == 0 and metadata:
+                lock_str = f" [LOCKED:{tracker.vlogger_locked_id}]" if tracker.vlogger_locked_id is not None else ""
+                summary = " | ".join([f"ID:{f['id']} {'V' if f['isVlogger'] else 'B'}" for f in metadata])
+                print(f"[ENGINE] Tracks{lock_str}: {summary}")
+
             time.sleep(0.001)
 
     def run(self):
